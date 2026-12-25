@@ -1,16 +1,30 @@
 # railtest
 
-在 Mac 终端模拟高铁分段售票和多人抢票。程序在本机生成模拟车次与乘客，退出后清空本次记录。
+在 Mac 终端模拟两趟高铁的购票、验票和乘车过程。记录仅在本次运行中保留。使用模拟身份信息，无需填写真实证件号。
 
-## 安装
-
-支持 macOS 12 及以上版本，包含 Apple 芯片和 Intel 两种架构。安装 [Homebrew](https://brew.sh/) 后运行：
+## 安装或更新
 
 ```sh
 brew tap hiroekiliku-hash/tap
 brew install hiroekiliku-hash/tap/railtest
 railtest
 ```
+
+已安装时运行 `brew update`，再运行 `brew upgrade hiroekiliku-hash/tap/railtest`。用 `railtest --version` 核对版本。支持 macOS 12 及以上，包含 Apple 芯片和 Intel 两种架构。
+
+## 查看两趟列车
+
+启动后输入 `/sample` 并回车，载入三名乘客的购票和验票记录。默认显示 09:10 的位置和乘客，输入 `0922` 再按回车查看下一时刻。输入 `/lookup` 查看 G01 的 1 号座。选中时间，分别输入 0910、0920 和 0922，可看到乘客 1 在座、座位暂空、乘客 2 在座。已有购票记录时示例不会覆盖数据。
+
+| 主菜单 | 命令 | 用法 |
+|---|---|---|
+| 1 乘客购票 | `/buy` | 选车次、起点和终点，确认后自动分配座位。每次购票对应一位模拟乘客。 |
+| 2 乘客验票 | `/board` | 默认选中当前车次首张未验车票，也可修改车次、票号、乘客编号、车站和时间。到站起允许验票，发车时停止。 |
+| 3 列车状态查询 | `/state` | 输入当日时间，查看 G01、G02 的位置和已上车且未到目的地的乘客。 |
+| 4 座位乘客查询 | `/lookup` | 输入车次编号 1 或 2、座位号、时间，查看在座乘客和各段售票情况。 |
+| 5 并发抢票测试 | `/test` | 使用独立测试列车，不会改动前四项的记录。 |
+
+上下键或 Tab 选择字段，左右键调整，输入数字可直接替换。时间支持 0922 和 09:22。回车提交，Esc 返回，q 退出。用 `/reset` 确认清空手动购票及验票记录。模拟按输入的时刻查询，允许回看历史时刻。
 
 ## 试一次抢票
 
@@ -39,4 +53,10 @@ brew uninstall railtest
 ```sh
 clang++ -std=c++17 -O2 -pthread railtest.cpp -o railtest
 ./railtest
+```
+
+运行交互测试：
+
+```sh
+python3 test_terminal.py ./railtest
 ```

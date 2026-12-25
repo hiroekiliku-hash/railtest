@@ -151,25 +151,46 @@ public:
         return {id, seat + 1};
     }
 
+    // 验票时间采用模拟列车当日的时刻，允许到站时上车，发车时停止。
+    std::string checkIn(int id, int passengerId, const std::string& station, int time) {
+        std::lock_guard<std::mutex> lock(bookingLock);
+        if (id <= 0 || id > static_cast<int>(tickets.size())) return "车票不存在";
+        Ticket& ticket = tickets[id - 1];
+        const Stop& stop = stops[ticket.from];
+        if (ticket.passengerId != passengerId) return "乘客与车票不符";
+        if (ticket.boardedAt >= 0) return "车票已使用";
+        if (station != stop.name) return "上车站不符";
+        if (time < stop.arrival) return "列车尚未到站";
+        if (time >= ticket.departure) return "列车已发车";
+        if (seats[ticket.seat].occupied[ticket.from] != id) return "座位与车票不符";
+        for (const Ticket& other : tickets)
+            if (other.seat == ticket.seat && isOnboard(other, time)) return "座位已有乘客";
+        ticket.boardedAt = time;
+        return "";
+    }
+
     bool board(int ticketNumber, const Passenger& passenger,
                const std::string& station, int time) {
+        return checkIn(ticketNumber, passenger.id, station, time).empty();
+    }
+
+    // 返回快照，让终端在锁外显示。座位号从 1 开始。
+    std::vector<Ticket> records(int seatNumber = 0) const {
         std::lock_guard<std::mutex> lock(bookingLock);
-        if (ticketNumber <= 0 || ticketNumber > static_cast<int>(tickets.size())) {
-            return false;
-        }
-        Ticket& ticket = tickets[ticketNumber - 1];
-        const Stop& stop = stops[ticket.from];
-        if (ticket.passengerId != passenger.id || ticket.boardedAt >= 0 ||
-            station != stop.name || time < stop.arrival || time >= ticket.departure) {
-            return false;
-        }
-        // 先由区段票号核对座位归属，再核对该座位上是否仍有旅客。
-        if (seats[ticket.seat].occupied[ticket.from] != ticket.number) return false;
-        for (const Ticket& other : tickets) {
-            if (other.seat == ticket.seat && isOnboard(other, time)) return false;
-        }
-        ticket.boardedAt = time;
-        return true;
+        if (seatNumber == 0) return tickets;
+        std::vector<Ticket> result;
+        if (seatNumber < 1 || seatNumber > capacity()) return result;
+        // 同一张全程票连续占用多个区段，只显示一次。
+        for (int id : seats[seatNumber - 1].occupied)
+            if (id && (result.empty() || result.back().number != id))
+                result.push_back(tickets.at(id - 1));
+        return result;
+    }
+
+    int capacity() const { return static_cast<int>(seats.size()); }
+
+    static bool isOnboard(const Ticket& ticket, int time) {
+        return ticket.boardedAt >= 0 && ticket.boardedAt <= time && time < ticket.arrival;
     }
 
     std::string positionAt(int time) const {
@@ -214,10 +235,6 @@ private:
             throw;
         }
         return id;
-    }
-
-    static bool isOnboard(const Ticket& ticket, int time) {
-        return ticket.boardedAt >= 0 && ticket.boardedAt <= time && time < ticket.arrival;
     }
 
     std::string number;
@@ -593,6 +610,7 @@ struct Counter {
     Train first{"G01", route1, 1};
     Train second{"G02", route2, 2};
     vector<string> history;
+    vector<unique_ptr<Passenger>> passengers;
     int train = 1;
     Trip trip{0, 1};
 
@@ -606,12 +624,16 @@ struct Counter {
     }
 
     string purchase() {
-        Passenger passenger;
+        auto person = make_unique<Passenger>();
+        Passenger& passenger = *person;
         passenger.id = int(history.size()) + 1;
+        passenger.identity = "ID-" + to_string(passenger.id);
+        passenger.phone = "TEL-" + to_string(passenger.id);
         passenger.name = "乘客" + to_string(passenger.id);
         // 票面座位由 sell 在锁内自动分配。
         Booking ticket = selectedTrain().sell(passenger, trip.from, trip.to);
         if (!ticket.ticketNumber) return journey() + "   无票";
+        passengers.push_back(std::move(person));
         history.push_back(passenger.name + "   " + journey() + "   " +
                           to_string(ticket.seatNumber) + " 号座   票号 " + to_string(ticket.ticketNumber));
         return "购票成功   " + to_string(ticket.seatNumber) + " 号座";
@@ -715,7 +737,7 @@ struct Race {
     }
 };
 
-enum Page { Home, Buy, Origin, Destination, Confirm, Reset, Test, People, Threads, Results, UserQuery, SeatQuery };
+enum Page { Home, Boarding, State, Lookup, Buy, Origin, Destination, Confirm, Reset, Test, People, Threads, Results, UserQuery, SeatQuery };
 using Option = pair<int, string>;
 
 struct Command {
@@ -724,7 +746,8 @@ struct Command {
 };
 
 const vector<Command> commands = {
-    {"buy","乘客购票"}, {"test","并发抢票"}, {"last","抢最后一张票"},
+    {"buy","乘客购票"}, {"board","乘客验票"}, {"state","列车状态查询"},
+    {"lookup","座位乘客查询"}, {"test","并发抢票"}, {"sample","载入示例"}, {"last","抢最后一张票"},
     {"mix","随机区间"}, {"full","全程抢票"}, {"lock","切换抢票锁"}, {"set","人数与线程数"},
     {"reset","重置购票"}, {"home","主菜单"}, {"quit","退出"}
 };
@@ -753,6 +776,11 @@ struct App {
     bool search = false;
     int commandIndex = 0;
 
+    // 手动购票与三项查询共用 Counter。抢票实验单独新建列车。
+    vector<string> fields;
+    bool replacing = true;
+    int minute = 550;
+
     void go(Page next, string notice = "") {
         page = next;
         message = notice;
@@ -773,7 +801,8 @@ struct App {
 
     vector<Option> choices() const {
         switch (page) {
-            case Home: return {{1,"乘客购票"}, {2,"并发抢票"}, {0,"退出"}};
+            case Home: return {{1,"乘客购票"}, {2,"乘客验票"}, {3,"列车状态查询"},
+                               {4,"座位乘客查询"}, {5,"并发抢票测试"}, {0,"退出"}};
             case Buy: return {{1,"G01    09:00 - 09:45    共 1 个座位"},
                               {2,"G02    09:20 - 10:05    共 2 个座位"},
                               {3,"重置购票记录"}, {0,"返回"}};
@@ -821,10 +850,171 @@ struct App {
         go(Results);
     }
 
+    bool inForm() const { return page == Boarding || page == State || page == Lookup; }
+
+    Train& formTrain() { return fields[0] == "2" ? counter->second : counter->first; }
+
+    void openForm(Page next) {
+        go(next);
+        replacing = true;
+        string train = to_string(counter->train);
+        if (page == State) fields = {clockText(minute)};
+        if (page == Lookup) fields = {train, "1", clockText(minute)};
+        if (page != Boarding) { submitForm(); return; }
+        fields = {train, "1", "1", "1", clockText(minute)};
+        for (const Ticket& t : formTrain().records()) {
+            if (t.boardedAt >= 0) continue;
+            fields = {train, to_string(t.number), to_string(t.passengerId),
+                      to_string(t.from + 1), clockText(t.from == 0 ? t.departure - 4 : t.departure - 3)};
+            break;
+        }
+    }
+
+    // 仅在空白会话下加载，使用与手动操作相同的售票与验票流程。
+    void sample() {
+        if (!counter->history.empty()) {
+            go(Buy, "已有车票。载入示例前请先重置购票记录。");
+            return;
+        }
+        auto& c = *counter;
+        c.train = 1;
+        c.trip = {0,1}; c.purchase();
+        c.trip = {1,2}; c.purchase();
+        c.train = 2;
+        c.trip = {0,2}; c.purchase();
+        require(c.first.board(1, *c.passengers[0], "合肥南", 536), "示例验票失败");
+        require(c.first.board(2, *c.passengers[1], "巢湖东", 562), "示例验票失败");
+        require(c.second.board(1, *c.passengers[2], "合肥南", 554), "示例验票失败");
+        c.train = 1;
+        minute = 550;
+        openForm(State);
+    }
+
+    static int parseTime(string s) {
+        if (s.size() == 5 && s[2] == ':') s.erase(2,1);
+        if (s.size() != 4 || numberOf(s) < 0) return -1;
+        int h = numberOf(s.substr(0,2)), m = numberOf(s.substr(2));
+        return h < 24 && m < 60 ? h * 60 + m : -1;
+    }
+
+    void formKey(int key) {
+        if (key == Up || key == Down || key == '\t') {
+            int n = static_cast<int>(fields.size());
+            cursor = (cursor + n + (key == Up ? -1 : 1)) % n;
+            replacing = true;
+            return;
+        }
+        if (key == '\n') { submitForm(); replacing = true; return; }
+        string& s = fields[cursor];
+        bool clock = cursor + 1 == static_cast<int>(fields.size());
+        message.clear();
+        if (key == Left || key == Right) {
+            int delta = key == Right ? 1 : -1;
+            if (clock) s = clockText((max(0,parseTime(s)) + delta + 1440) % 1440);
+            else {
+                int high = cursor == 0 ? 2 : page == Lookup ? formTrain().capacity()
+                    : cursor == 1 ? int(formTrain().records().size())
+                    : cursor == 2 ? int(counter->passengers.size()) : 3;
+                s = to_string(clamp(numberOf(s) + delta, 1, max(1,high)));
+            }
+            replacing = true;
+        } else if (key == 127 || key == 8) {
+            if (!s.empty()) s.pop_back();
+            replacing = false;
+        } else if ((key >= '0' && key <= '9') || (clock && key == ':')) {
+            if (replacing) s.clear();
+            if (s.size() < 6) s += char(key);
+            replacing = false;
+        }
+    }
+
+    string trainState(Train& train, const string& name, int time) {
+        string out = name + "   " + train.positionAt(time);
+        int count = 0;
+        for (const Ticket& t : train.records()) {
+            if (!Train::isOnboard(t,time)) continue;
+            out += "   " + t.passengerName + "/" + to_string(t.seat+1) + "号座";
+            ++count;
+        }
+        return out + "   在车 " + to_string(count) + "/" + to_string(train.capacity());
+    }
+
+    string seatState(Train& train, int seat, int time) {
+        if (seat < 1 || seat > train.capacity()) return "座位号无效";
+        string occupant = "当前无人", bookings;
+        for (const Ticket& t : train.records(seat)) {
+            bool aboard = Train::isOnboard(t,time);
+            if (aboard) occupant = "在座 " + t.passengerName;
+            string state = aboard ? "在车" : time >= t.arrival ? "行程已结束" :
+                time >= t.departure ? "未乘车" : "尚未上车";
+            bookings += "\n票号 " + to_string(t.number) + "   " + t.passengerName + "   "
+                + tripText({t.from,t.to}) + "   " + clockText(t.departure) + "-"
+                + clockText(t.arrival) + "   " + state;
+        }
+        return to_string(seat) + " 号座   " + occupant
+            + (bookings.empty() ? "\n尚未售票" : bookings);
+    }
+
+    void submitForm() {
+        int time = parseTime(fields.back());
+        if (time < 0) { message = "时间应为 00:00 至 23:59"; return; }
+        fields.back() = clockText(time);
+        if (page == State) {
+            minute = time;
+            message = clockText(time) + "\n" + trainState(counter->first,"G01",time)
+                + "\n" + trainState(counter->second,"G02",time);
+            return;
+        }
+        if (fields[0] != "1" && fields[0] != "2") { message="请选择车次 1 或 2"; return; }
+        auto& train = formTrain();
+        string label = "G0" + fields[0] + "   " + clockText(time) + "   ";
+        if (page == Lookup) {
+            minute = time;
+            message = label + seatState(train, numberOf(fields[1]), time);
+            return;
+        }
+        int stop = numberOf(fields[3]);
+        if (stop < 1 || stop > 3) { message = "车站编号无效"; return; }
+        string error = train.checkIn(numberOf(fields[1]), numberOf(fields[2]),
+                                     route1[stop-1].name, time);
+        message = error.empty() ? label + "验票通过   乘客" + fields[2] + " 已上车"
+                                : "拒绝上车   " + error;
+        if (error.empty()) { minute = time; counter->train = numberOf(fields[0]); }
+    }
+
+    void drawForm() {
+        vector<string> labels;
+        if (page == Boarding) labels = {"车次","票号","乘客编号","上车站","时间"};
+        if (page == Lookup) labels = {"车次","座位号","时间"};
+        if (page == State) labels = {"时间"};
+        cout << (page == Boarding ? "乘客验票" : page == Lookup ? "座位乘客查询" : "列车状态查询")
+             << "\n\n         [1] 合肥南     [2] 巢湖东     [3] 芜湖\n"
+             << "[1] G01  08:50-09:00    09:20-09:25    09:45\n"
+             << "[2] G02  09:10-09:20    09:40-09:44    10:05\n\n";
+        for (int i = 0; i < int(fields.size()); ++i)
+            cout << (i == cursor ? "\033[1;36m> " : "  ") << labels[i] << "   " << fields[i] << "\033[0m\n";
+        if (!message.empty()) cout << "\n" << message << '\n';
+        if (page == Boarding) {
+            if (counter->history.empty()) cout << "\n请先购票  /buy\n";
+            else if (fields[0]=="1" || fields[0]=="2") {
+                for (const auto& t : formTrain().records())
+                    cout << "\nG0" << fields[0] << "  票号 " << t.number << "  " << t.passengerName
+                         << "  " << tripText({t.from,t.to}) << "  " << t.seat+1 << "号座"
+                         << (t.boardedAt >= 0 ? "  已验" : "  未验");
+                cout << '\n';
+            }
+        }
+        cout << "\n↑↓ 选项  ←→ 调整  输入数字（时间如 0922）  回车确认  Esc 返回";
+    }
+
+
     void choose(int n) {
         if (n == 0) { back(); return; }
         switch (page) {
-            case Home: go(n == 1 ? Buy : Test); break;
+            case Home:
+                if (n == 1 || n == 5) go(n == 1 ? Buy : Test);
+                else openForm(n == 2 ? Boarding : n == 3 ? State : Lookup);
+                break;
             case Buy:
                 if (n == 3) go(Reset);
                 else { counter->train = n; go(Origin); }
@@ -896,6 +1086,10 @@ struct App {
             message = "该命令无需参数";
             return;
         }
+        if (cmd == "board") openForm(Boarding);
+        if (cmd == "state") openForm(State);
+        if (cmd == "lookup") openForm(Lookup);
+        if (cmd == "sample") sample();
         if (cmd == "home") go(Home);
         if (cmd == "buy") go(Buy);
         if (cmd == "test") go(Test);
@@ -970,6 +1164,7 @@ struct App {
         }
         if (key == 'q') { quit = true; return; }
         if (key == EscapeKey) { back(); return; }
+        if (inForm()) { formKey(key); return; }
         if (key == 127 || key == 8) {
             if (!input.empty()) input.pop_back();
             return;
@@ -1085,11 +1280,11 @@ struct App {
             cout << flush;
             return;
         }
-        if (page == Buy || page == Test) {
-            cout << (page == Buy ? "\033[1;36m[乘客购票]\033[0m    并发抢票"
-                                : " 乘客购票    \033[1;36m[并发抢票]\033[0m") << "\n\n";
-        }
+        if (inForm()) { drawForm(); cout << flush; return; }
+        if (page == Buy || page == Test)
+            cout << (page == Buy ? "乘客购票" : "并发抢票测试") << "\n\n";
         switch (page) {
+            case Home: cout << "/sample  载入两车示例\n\n"; break;
             case Buy: cout << "合肥南 -> 巢湖东 -> 芜湖\n\n"; break;
             case Origin: cout << "出发站\n\n"; break;
             case Destination: cout << route1[counter->trip.from].name << " 出发  /  到达站\n\n"; break;
@@ -1141,6 +1336,8 @@ int main(int argc, char* argv[]) {
                 app.draw();
                 app.handle(readKey());
             }
+        } else if (argc == 2 && option == "--version") {
+            cout << "railtest 1.1.0\n";
         } else if (argc == 2 && option == "--demo") {
             demo();
         } else if (argc == 2 && option == "--bench") {
@@ -1148,7 +1345,7 @@ int main(int argc, char* argv[]) {
         } else if (argc == 2 && option == "--segments") {
             segmentTest();
         } else {
-            cerr << "用法：railtest [--demo | --bench | --segments]\n";
+            cerr << "用法：railtest [--demo | --bench | --segments | --version]\n";
             return 1;
         }
     } catch (const exception& error) {
