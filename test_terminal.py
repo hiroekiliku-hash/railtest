@@ -90,9 +90,40 @@ third = first + "/buy\n" + down + "\n\n" + down + "\n\n" + board + "\n"
 screen(third, "乘客3 已上车")
 screen(third + "/state\n0922\n", "乘客2/1号座", "乘客3/1号座")
 screen(third + "/lookup\n1" + down*2 + "0920\n", "当前无人", "尚未上车")
-assert "1.2.0" in run("--version")
+assert "1.3.0" in run("--version")
 assert "G02" in run("--demo")
 assert "oversold=0" in run("--segments")
 rows = list(csv.DictReader(run("--bench").splitlines()))
 assert len(rows) == 20 and all(r["sold"] == "576" and r["oversold"] == "0" for r in rows)
 print("OK: five menus, boarding, passenger timelines, seat reuse, lock switch and 20 benchmark rounds")
+
+# All four trains are always present in the same session.
+screen("/buy\n", "G01", "G02", "G03", "G04", "杭州西", "福州", "9 站   576 座", "12 站   1152 座")
+def book(n, first, last):
+    return "/buy\n" + down*(n-1) + "\n" + down*(first-1) + "\n" + down*(last-first-1) + "\n\n"
+
+four = buy + book(2,1,3) + book(3,1,9) + book(4,1,12)
+screen(four,"乘客1   G01","乘客2   G02","乘客3   G03","乘客4   G04","购票成功   1 号座")
+screen(four + board + "\n","G04","乘客4 已上车")
+screen(four + book(4,11,12),"南平市 -> 福州","购票成功   2 号座")
+screen(four + book(3,8,9),"湖州 -> 杭州西","购票成功   2 号座")
+screen(book(4,11,12) + board + "\n","南平市","验票通过")
+screen(book(3,8,9) + board + down*3 + "2\n","上车站不符")
+screen(book(4,11,12) + board + down*4 + "1223\n","列车已发车")
+screen(sample + "/state\n0910\n","G01","G02","G03","G04","在车 1/576","在车 2/1152")
+for when, expected in [("0914","乘客4"), ("0915",""), ("0916","乘客5"), ("1008",""), ("1009","乘客6")]:
+    screen(sample + "/lookup\n3" + down*2 + when + "\n",
+           "在座 " + expected if expected else "当前无人","合肥南 -> 宣城","宣城 -> 安吉","安吉 -> 杭州西")
+screen(sample + "/lookup\n4" + down + "1152\n","尚未售票")
+screen(sample + "/lookup\n4" + down + "1153\n","座位号无效")
+screen(sample + "/lookup\n5\n","车次编号应为")
+screen("/full 5\n","车次编号应为")
+for n,seats in enumerate([1,2,576,1152],1):
+    screen(f"/full {n}\n", f"G0{n}", f"成功 {seats} 人", "重复售票 0 张")
+    screen(f"/last G0{n}\n/won\n", "成功 1 人", f"{seats} 号座", "重复售票 0 张")
+for n in [3,4]:
+    screen(f"/mix {n}\n/shared\n", f"G0{n}", "分段共用", "重复售票 0 张")
+    screen(f"/mix {n}\nL", f"G0{n}", "已关闭")
+    screen(f"/full {n}\nLL", f"G0{n}", "已开启", "重复售票 0 张")
+screen(four + "/full 4\n/lookup\n", "G04", "乘客4", "合肥南 -> 福州")
+print("OK: G01-G04 services, last segments, multi-user handovers and train-specific races")
