@@ -3,20 +3,29 @@ import csv
 import re
 import subprocess
 import sys
+import os
+import tempfile
+from pathlib import Path
+from collections import Counter
 
 exe = sys.argv[1] if len(sys.argv) > 1 else "railtest"
 
 
-def run(*args, keys=""):
+def run(*args, keys="", data=None):
+    if data is None:
+        with tempfile.TemporaryDirectory() as tmp:
+            return run(*args,keys=keys,data=tmp)
+    env = dict(os.environ, RAILTEST_DATA_DIR=data)
     return subprocess.run([exe, *args], input=keys, check=True, capture_output=True,
-                          text=True, timeout=30).stdout
+                          text=True, timeout=30,env=env).stdout
 
 
-def screen(keys, *expected):
-    out = run(keys=keys).split("\033[2J")[-1]
+def screen(keys, *expected, data=None):
+    out = run(keys=keys,data=data).split("\033[2J")[-1]
     out = re.sub(r"\033\[[\d;]*m", "", out)
     for item in expected:
         assert item in out, (item, out)
+    return out
 
 
 esc = "\033"
@@ -51,7 +60,7 @@ screen(sample + "/lookup\n" + down + "2\n", "座位号无效")
 screen(buy + sample, "请先用 /reset")
 screen(sample + "/reset\n\n/state\n", "在车 0/1", "在车 0/2")
 screen(sample + "/full\nL", "已关闭", "模拟出票")
-screen(sample + "/full\nLL", "成功 576 人", "重复售票 0 张")
+screen(sample + "/full\nLL", "成功 0 人", "重复售票 0 张")
 screen(sample + "/mix\n/shared\n", "分段共用", "重复售票 0 张")
 screen(sample + "/last\n/won\n", "成功 1 人", "576 号座")
 screen(sample + "/full\nL/state\n0922\n", "乘客2/1号座", "乘客3/1号座")
@@ -90,7 +99,7 @@ third = first + "/buy\n" + down + "\n\n" + down + "\n\n" + board + "\n"
 screen(third, "乘客3 已上车")
 screen(third + "/state\n0922\n", "乘客2/1号座", "乘客3/1号座")
 screen(third + "/lookup\n1" + down*2 + "0920\n", "当前无人", "尚未上车")
-assert "1.3.0" in run("--version")
+assert "1.4.0" in run("--version")
 assert "G02" in run("--demo")
 assert "oversold=0" in run("--segments")
 rows = list(csv.DictReader(run("--bench").splitlines()))
@@ -125,5 +134,49 @@ for n in [3,4]:
     screen(f"/mix {n}\n/shared\n", f"G0{n}", "分段共用", "重复售票 0 张")
     screen(f"/mix {n}\nL", f"G0{n}", "已关闭")
     screen(f"/full {n}\nLL", f"G0{n}", "已开启", "重复售票 0 张")
-screen(four + "/full 4\n/lookup\n", "G04", "乘客4", "合肥南 -> 福州")
+screen(four + "/full 4\n/lookup\n" + down + "1\n", "G04", "乘客4", "合肥南 -> 福州")
 print("OK: G01-G04 services, last segments, multi-user handovers and train-specific races")
+
+# Every call starts a new process. Only a confirmed reset may discard tickets.
+with tempfile.TemporaryDirectory() as path:
+    screen(buy + "/full\n", "成功 576 人", "已存入 G03", data=path)
+    screen("/state\n","已售座位 576/576","在车 0/576","已售座位 1/1",data=path)
+    screen("/lookup\n","用户","合肥南 -> 杭州西", data=path)
+    screen("/full 3\n", "成功 0 人","本轮无票",data=path)
+    screen("/tickets 3\n","累计出票 576 张",data=path)
+    screen("/board\n\n", "验票通过",data=path)
+    screen("/state\n0910\n","在车 1/576",data=path)
+    screen("/reset 3\n"+esc+"/tickets 3\n","累计出票 576 张",data=path)
+    screen("/reset 3\n\n/state\n","已售座位 0/576","已售座位 1/1",data=path)
+    screen("/tickets 1\n","乘客1",data=path)
+    screen("/reset\n\n/state\n","已售座位 0/1","已售座位 0/576",data=path)
+    screen("/state\n","已售座位 0/1","已售座位 0/576",data=path)
+    screen("/set\n100\n8\n/full 4\n/full 4\n/state\n", "已售座位 200/1152",data=path)
+    screen("/last 4\n","成功 1 人","1152 号座","本轮预售 951 张",data=path)
+    screen("/state\n","已售座位 1152/1152",data=path)
+    screen("/tickets 4\n","累计出票 1152 张",data=path)
+
+# A ticket can span many segments. All involved people, including the first, are marked.
+with tempfile.TemporaryDirectory() as path:
+    file = Path(path)/"tickets-v1.txt"
+    rows = ["1 用户1 0 0 8 -1","2 用户2 0 0 1 -1","3 用户3 0 7 8 -1",
+            "4 用户4 1 0 5 -1","5 用户5 1 5 8 -1"]
+    file.write_text("railtest-v1 3 6 550 1\n0\n0\n5\n"+"\n".join(rows)+"\n0\nEND\n")
+    screen("/state\n","已售 5 张","已售座位 2/576","冲突 3 人",data=path)
+    screen("/tickets 3\n","累计出票 5 张","冲突 3 人",data=path)
+    lookup = screen("/tickets 3\n\n","用户1","用户2","用户3",data=path)
+    assert lookup.count("冲突")==3
+    assert "冲突" not in screen("/lookup\n"+down+"2\n","用户4","用户5",data=path)
+    screen("/full 3\n","成功 574 人",data=path)
+    screen("/tickets 3\n","累计出票 579 张","冲突 3 人",data=path)
+
+with tempfile.TemporaryDirectory() as path:
+    output=screen("/test\nL/full 4\n","已关闭","已存入 G04",data=path)
+    sold=int(re.search(r"模拟出票 (\d+) 人",output)[1])
+    tickets=(Path(path)/"tickets-v1.txt").read_text().splitlines()
+    seat_counts=Counter(int(r.split()[2]) for r in tickets if "用户" in r)
+    assert len(seat_counts)==1152 and sum(seat_counts.values())==sold
+    conflicts=sum(n for n in seat_counts.values() if n>1)
+    screen("/tickets 4\n",f"累计出票 {sold} 张",f"冲突 {conflicts} 人",data=path)
+    screen("/state\n",f"已售 {sold} 张", "已售座位 1152/1152", data=path)
+print("OK: durable locked and unlocked tickets, passenger conflicts, remaining seats, validation and reset")
