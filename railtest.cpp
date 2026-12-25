@@ -564,12 +564,16 @@ int nextByte(int timeout) {
 }
 
 int readKey() {
-    int key = nextByte(-1);
+    static int pending = -1;
+    int key = pending < 0 ? nextByte(-1) : std::exchange(pending, -1);
     if (key == '\r') return '\n';
     if (key != 27) return key;
     int prefix = nextByte(60);
-    if (prefix == EscapeKey || prefix == Quit) return prefix;
-    if (prefix != '[' && prefix != 'O') return EscapeKey;
+    if (prefix == EscapeKey) return EscapeKey;
+    if (prefix != '[' && prefix != 'O') {
+        pending = prefix;
+        return EscapeKey;
+    }
     string digits;
     for (int i = 0; i < 16; ++i) {
         int c = nextByte(60);
@@ -740,20 +744,27 @@ struct Race {
 enum Page { Home, Boarding, State, Lookup, Buy, Origin, Destination, Confirm, Reset, Test, People, Threads, Results, UserQuery, SeatQuery };
 using Option = pair<int, string>;
 
+// 主页、功能索引和抢票菜单使用同一组名称和操作。
 struct Command {
-    string name;
-    string label;
+    string group, name, label;
 };
 
-const vector<Command> commands = {
-    {"buy","乘客购票"}, {"board","乘客验票"}, {"state","列车状态查询"},
-    {"lookup","座位乘客查询"}, {"test","并发抢票"}, {"sample","载入示例"}, {"last","抢最后一张票"},
-    {"mix","随机区间"}, {"full","全程抢票"}, {"lock","切换抢票锁"}, {"set","人数与线程数"},
-    {"reset","重置购票"}, {"home","主菜单"}, {"quit","退出"}
+const vector<Command> homeItems = {
+    {"乘车服务","buy","乘客购票"}, {"乘车服务","board","乘客验票"},
+    {"信息查询","state","列车状态查询"}, {"信息查询","lookup","座位乘客查询"},
+    {"并发实验","test","并发抢票测试"}
 };
-const vector<Command> resultCommands = {
-    {"user","查询用户"}, {"seat","查询座位"}, {"won","购票成功"},
-    {"shared","分段共用"}, {"conflict","重复售票"}, {"all","全部订单"}
+const vector<Command> testItems = {
+    {"抢票场景","full","全程抢票"}, {"抢票场景","mix","随机区间"},
+    {"抢票场景","last","抢最后一张票"}, {"实验设置","set","人数与线程数"}
+};
+const vector<Command> toolsMenu = {
+    {"演示数据","sample","载入两车示例"}, {"演示数据","reset","清空购票和验票记录"}
+};
+const vector<Command> resultItems = {
+    {"本轮订单","all","全部订单"}, {"本轮订单","won","已出票"},
+    {"本轮订单","conflict","冲突用户"}, {"本轮订单","shared","分段共用"},
+    {"本轮订单","user","按用户查找"}, {"本轮订单","seat","按座位查找"}
 };
 
 int numberOf(const string& text) {
@@ -775,6 +786,11 @@ struct App {
     bool useLock = true;
     bool search = false;
     int commandIndex = 0;
+    string query, indexNotice;
+    int homeCursor = 0, testCursor = 0;
+    int filterKind = 8, filterValue = 0;
+    int detailSeat = 0, listCursor = 0;
+    int queryCursor = 0;
 
     // 手动购票与三项查询共用 Counter。抢票实验单独新建列车。
     vector<string> fields;
@@ -785,47 +801,42 @@ struct App {
         page = next;
         message = notice;
         input.clear();
-        cursor = 0;
+        cursor = next == Home ? homeCursor : next == Test ? testCursor : 0;
         search = false;
     }
 
     void back() {
         switch (page) {
-            case Home: quit = true; break;
-            case Origin: case Destination: case Confirm: case Reset: go(Buy); break;
-            case People: case Threads: case Results: go(Test); break;
-            case UserQuery: case SeatQuery: go(Results); break;
+            case Home: return;
+            case Origin: go(Buy); cursor = counter->train - 1; break;
+            case Destination: go(Origin); cursor = counter->trip.from; break;
+            case Confirm: go(Destination); cursor = counter->trip.to - counter->trip.from - 1; break;
+            case Threads: go(People); break;
+            case People: go(Test); break;
+            case Results:
+                if (detailSeat) {
+                    filter(filterKind,filterValue);
+                    cursor = listCursor;
+                } else if (filterKind != 8) filter(8);
+                else go(Test);
+                break;
+            case UserQuery: case SeatQuery: go(Results); cursor = queryCursor; break;
             default: go(Home);
         }
     }
 
     vector<Option> choices() const {
         switch (page) {
-            case Home: return {{1,"乘客购票"}, {2,"乘客验票"}, {3,"列车状态查询"},
-                               {4,"座位乘客查询"}, {5,"并发抢票测试"}, {0,"退出"}};
             case Buy: return {{1,"G01    09:00 - 09:45    共 1 个座位"},
-                              {2,"G02    09:20 - 10:05    共 2 个座位"},
-                              {3,"重置购票记录"}, {0,"返回"}};
-            case Origin: return {{1,"合肥南"}, {2,"巢湖东"}, {0,"返回"}};
+                              {2,"G02    09:20 - 10:05    共 2 个座位"}};
+            case Origin: return {{1,"合肥南"}, {2,"巢湖东"}};
             case Destination:
-                if (counter->trip.from == 0) return {{2,"巢湖东"}, {3,"芜湖"}, {0,"返回"}};
-                return {{3,"芜湖"}, {0,"返回"}};
-            case Confirm: return {{1,"确认购票（自动分配座位）"}, {0,"取消"}};
-            case Reset: return {{0,"取消"}, {1,"确认清空购票记录"}};
-            case Test: return {{1,"抢最后一张票   余票 1 张"}, {2,"随机区间     共 " + to_string(testSeats) + " 个座位"},
-                               {3,"全程抢票     共 " + to_string(testSeats) + " 个座位"},
-                               {4,"人数与线程数"}, {0,"返回"}};
+                if (counter->trip.from == 0) return {{2,"巢湖东"}, {3,"芜湖"}};
+                return {{3,"芜湖"}};
+            case Confirm: return {{1,"确认购票（自动分配座位）"}};
+            case Reset: return {{1,"确认清空手动购票与验票记录"}};
             default: return {};
         }
-    }
-
-    // 设置页既可直接输入，也可用方向键在常用值之间切换。
-    vector<int> presets() const {
-        if (page == People) return {100, 500, 1000, 5000, 8000, 10000};
-        vector<int> values;
-        for (int n : {1, 2, 4, 8, 16, 32})
-            if (n <= pendingPeople) values.push_back(n);
-        return values;
     }
 
     void run(int mode) {
@@ -846,6 +857,9 @@ struct App {
     }
 
     void filter(int kind, int value = 0) {
+        filterKind = kind;
+        filterValue = value;
+        detailSeat = 0;
         rows = race->selectRows(kind, value);
         go(Results);
     }
@@ -873,7 +887,7 @@ struct App {
     // 仅在空白会话下加载，使用与手动操作相同的售票与验票流程。
     void sample() {
         if (!counter->history.empty()) {
-            go(Buy, "已有车票。载入示例前请先重置购票记录。");
+            go(Buy, "已有车票，请先用 /reset 清空记录。");
             return;
         }
         auto& c = *counter;
@@ -898,30 +912,20 @@ struct App {
     }
 
     void formKey(int key) {
-        if (key == Up || key == Down || key == '\t') {
-            int n = static_cast<int>(fields.size());
-            cursor = (cursor + n + (key == Up ? -1 : 1)) % n;
+        if (key == Up || key == Down) {
+            cursor = clamp(cursor + (key == Up ? -1 : 1), 0, int(fields.size()) - 1);
             replacing = true;
             return;
         }
         if (key == '\n') { submitForm(); replacing = true; return; }
         string& s = fields[cursor];
         bool clock = cursor + 1 == static_cast<int>(fields.size());
+        if (key != 127 && key != 8 && !(key >= '0' && key <= '9') && !(clock && key == ':')) return;
         message.clear();
-        if (key == Left || key == Right) {
-            int delta = key == Right ? 1 : -1;
-            if (clock) s = clockText((max(0,parseTime(s)) + delta + 1440) % 1440);
-            else {
-                int high = cursor == 0 ? 2 : page == Lookup ? formTrain().capacity()
-                    : cursor == 1 ? int(formTrain().records().size())
-                    : cursor == 2 ? int(counter->passengers.size()) : 3;
-                s = to_string(clamp(numberOf(s) + delta, 1, max(1,high)));
-            }
-            replacing = true;
-        } else if (key == 127 || key == 8) {
+        if (key == 127 || key == 8) {
             if (!s.empty()) s.pop_back();
             replacing = false;
-        } else if ((key >= '0' && key <= '9') || (clock && key == ':')) {
+        } else {
             if (replacing) s.clear();
             if (s.size() < 6) s += char(key);
             replacing = false;
@@ -987,10 +991,9 @@ struct App {
         if (page == Boarding) labels = {"车次","票号","乘客编号","上车站","时间"};
         if (page == Lookup) labels = {"车次","座位号","时间"};
         if (page == State) labels = {"时间"};
-        cout << (page == Boarding ? "乘客验票" : page == Lookup ? "座位乘客查询" : "列车状态查询")
-             << "\n\n         [1] 合肥南     [2] 巢湖东     [3] 芜湖\n"
-             << "[1] G01  08:50-09:00    09:20-09:25    09:45\n"
-             << "[2] G02  09:10-09:20    09:40-09:44    10:05\n\n";
+        cout << "          1 合肥南        2 巢湖东        3 芜湖\n"
+             << "  1 G01   08:50-09:00     09:20-09:25     09:45\n"
+             << "  2 G02   09:10-09:20     09:40-09:44     10:05\n\n";
         for (int i = 0; i < int(fields.size()); ++i)
             cout << (i == cursor ? "\033[1;36m> " : "  ") << labels[i] << "   " << fields[i] << "\033[0m\n";
         if (!message.empty()) cout << "\n" << message << '\n';
@@ -1004,20 +1007,16 @@ struct App {
                 cout << '\n';
             }
         }
-        cout << "\n↑↓ 选项  ←→ 调整  输入数字（时间如 0922）  回车确认  Esc 返回";
+        cout << "\n";
+        if (fields.size()>1) cout << "↑↓ 选字段   ";
+        cout << "数字输入（如 0922）   回车" << (page == Boarding ? "验票" : "查询");
     }
 
 
     void choose(int n) {
-        if (n == 0) { back(); return; }
         switch (page) {
-            case Home:
-                if (n == 1 || n == 5) go(n == 1 ? Buy : Test);
-                else openForm(n == 2 ? Boarding : n == 3 ? State : Lookup);
-                break;
             case Buy:
-                if (n == 3) go(Reset);
-                else { counter->train = n; go(Origin); }
+                counter->train = n; go(Origin);
                 break;
             case Origin:
                 counter->trip.from = n - 1;
@@ -1032,11 +1031,8 @@ struct App {
             case Confirm: go(Buy, counter->purchase()); break;
             case Reset:
                 counter = make_unique<Counter>();
-                go(Buy, "已重置");
-                break;
-            case Test:
-                if (n == 4) go(People);
-                else run(n);
+                minute = 550;
+                go(Home, "已清空购票和验票记录");
                 break;
             case People:
                 pendingPeople = n;
@@ -1064,47 +1060,44 @@ struct App {
         input.clear();
     }
 
+    // 索引只负责选中操作，回车才执行。打开和关闭索引不会改动原页面。
     vector<Command> matching() const {
         vector<Command> matches;
-        string prefix = input.substr(0, input.find(' '));
-        auto append = [&](const vector<Command>& list) {
-            for (const auto& cmd : list)
-                if (cmd.name.find(prefix) == 0) matches.push_back(cmd);
+        string prefix = query.substr(0, query.find(' '));
+        auto append = [&](const vector<Command>& items) {
+            for (const auto& item : items)
+                if (item.name.find(prefix) == 0) matches.push_back(item);
         };
-        if (race) append(resultCommands);
-        append(commands);
+        if (page == Results) append(resultItems);
+        append(homeItems);
+        append(testItems);
+        append(toolsMenu);
         return matches;
     }
 
-    void executeCommand() {
-        auto matches = matching();
-        if (matches.empty()) return;
-        string cmd = matches[commandIndex].name;
-        size_t space = input.find(' ');
-        string arg = space == string::npos ? "" : input.substr(space + 1);
-        if (!arg.empty() && cmd != "user" && cmd != "seat") {
-            message = "该命令无需参数";
-            return;
-        }
-        if (cmd == "board") openForm(Boarding);
-        if (cmd == "state") openForm(State);
-        if (cmd == "lookup") openForm(Lookup);
-        if (cmd == "sample") sample();
-        if (cmd == "home") go(Home);
+    void activate(const string& cmd, const string& arg = "") {
+        for (int i = 0; i < int(homeItems.size()); ++i)
+            if (homeItems[i].name == cmd) homeCursor = i;
+        for (int i = 0; i < int(testItems.size()); ++i)
+            if (testItems[i].name == cmd) { homeCursor = 4; testCursor = i; }
+
         if (cmd == "buy") go(Buy);
-        if (cmd == "test") go(Test);
-        if (cmd == "lock") toggleLock();
-        if (cmd == "set") go(People);
-        if (cmd == "reset") go(Reset);
-        if (cmd == "quit") quit = true;
-        if (cmd == "last") run(1);
-        if (cmd == "mix") run(2);
-        if (cmd == "full") run(3);
-        if (cmd == "won") filter(5);
-        if (cmd == "shared") filter(6);
-        if (cmd == "conflict") filter(7);
-        if (cmd == "all") filter(8);
-        if (cmd == "user" || cmd == "seat") {
+        else if (cmd == "board") openForm(Boarding);
+        else if (cmd == "state") openForm(State);
+        else if (cmd == "lookup") openForm(Lookup);
+        else if (cmd == "test") go(Test);
+        else if (cmd == "sample") { sample(); homeCursor = page == State ? 2 : 0; }
+        else if (cmd == "reset") go(Reset);
+        else if (cmd == "set") go(People);
+        else if (cmd == "last") run(1);
+        else if (cmd == "mix") run(2);
+        else if (cmd == "full") run(3);
+        else if (cmd == "won") filter(5);
+        else if (cmd == "shared") filter(6);
+        else if (cmd == "conflict") filter(7);
+        else if (cmd == "all") filter(8);
+        else if (cmd == "user" || cmd == "seat") {
+            queryCursor = cursor;
             go(cmd == "user" ? UserQuery : SeatQuery);
             if (!arg.empty()) enterNumber(numberOf(arg));
         }
@@ -1112,132 +1105,126 @@ struct App {
 
     void commandKey(int key) {
         auto matches = matching();
-        if (key == EscapeKey) { search = false; input.clear(); return; }
-        if (key == '\n') { executeCommand(); return; }
-        if ((key == Up || key == Down) && !matches.empty()) {
-            int n = int(matches.size());
-            commandIndex = (commandIndex + n + (key == Up ? -1 : 1)) % n;
-            return;
+        indexNotice.clear();
+        if (key == EscapeKey) { search = false; return; }
+        if (key == Up || key == Down) {
+            if (!matches.empty())
+                commandIndex = clamp(commandIndex + (key == Up ? -1 : 1), 0, int(matches.size())-1);
+        } else if (key == '\n' && !matches.empty()) {
+            string cmd = matches[commandIndex].name;
+            size_t space = query.find(' ');
+            string arg = space == string::npos ? "" : query.substr(space + 1);
+            if (!arg.empty() && cmd != "user" && cmd != "seat") {
+                indexNotice = "该命令无需参数";
+                return;
+            }
+            activate(cmd,arg);
+        } else if (key == 127 || key == 8) {
+            if (!query.empty()) query.pop_back();
+            commandIndex = 0;
+        } else if (key >= 32 && key < 127 && query.size() < 32) {
+            query += char(key);
+            commandIndex = 0;
         }
-        if (key == 127 || key == 8) {
-            if (input.empty()) search = false;
-            else input.pop_back();
-        } else if ((key == '\t' || key == Right) && !matches.empty()) {
-            input = matches[commandIndex].name;
-        } else if (key >= 32 && key < 127 && input.size() < 32) {
-            input += char(key);
-        }
-        commandIndex = 0;
     }
 
     void resultKey(int key) {
         int last = max(0, int(rows.size()) - 1);
-        if (key == Left || key == PgUp || key == '2') cursor = max(0, cursor - pageSize);
-        if (key == Right || key == PgDown || key == '1') cursor = min(last, cursor + pageSize);
-        if (key == Up) cursor = max(0, cursor - 1);
-        if (key == Down) cursor = min(last, cursor + 1);
-        if (key == '3') go(UserQuery);
-        if (key == '4') go(SeatQuery);
-        if (key >= '5' && key <= '8') filter(key - '0');
-        if (key == '0') go(Test);
-        if (key == '\n' && !rows.empty()) {
-            int seat = race->replies[rows[cursor]].seatNumber;
-            if (seat > 0) filter(4, seat);
-            else message = "该用户未购得车票";
-        }
+        message.clear();
+        if (key == Left && cursor >= pageSize) cursor = (cursor / pageSize - 1) * pageSize;
+        if (key == Right && cursor / pageSize < last / pageSize) cursor = (cursor / pageSize + 1) * pageSize;
+        if (key == Up && cursor % pageSize != 0) --cursor;
+        if (key == Down && (cursor+1) % pageSize != 0) cursor = min(last, cursor + 1);
+        if (key != '\n' || rows.empty() || detailSeat || filterKind == 4) return;
+        int seat = race->replies[rows[cursor]].seatNumber;
+        if (seat == 0) { message = "该用户未购得车票"; return; }
+        listCursor = cursor;
+        detailSeat = seat;
+        rows = race->selectRows(4,seat);
+        cursor = 0;
+    }
+
+    void menuKey(int key) {
+        auto options = choices();
+        int size = int(options.size());
+        if (page == Home) size = int(homeItems.size());
+        if (page == Test) size = int(testItems.size());
+        if (size == 0) return;
+        if (key == Up || key == Down)
+            cursor = clamp(cursor + (key == Up ? -1 : 1), 0, size - 1);
+        if (key != '\n') return;
+        if (page == Home) activate(homeItems[cursor].name);
+        else if (page == Test) activate(testItems[cursor].name);
+        else choose(options[cursor].first);
     }
 
     void handle(int key) {
-        if (key == Quit) { quit = true; return; }
+        if (key == Quit) { quit = true; return; } // 终端中断或输入流结束
         if (key == Ignore) return;
-        if (search) { message.clear(); commandKey(key); return; }
-        if ((key == 'l' || key == 'L') && (page == Test || page == Results)) {
-            toggleLock();
-            return;
-        }
+        if (search) { commandKey(key); return; }
         if (key == '/') {
             search = true;
-            input.clear();
-            message.clear();
+            query.clear();
+            indexNotice.clear();
             commandIndex = 0;
             return;
         }
-        if (key == 'q') { quit = true; return; }
         if (key == EscapeKey) { back(); return; }
+        if (page == Home && (key == 'q' || key == 'Q')) { quit = true; return; }
+        if ((page == Test || page == Results) && (key == 'l' || key == 'L')) {
+            toggleLock();
+            return;
+        }
         if (inForm()) { formKey(key); return; }
+        if (page == Results) { resultKey(key); return; }
+        if (page != People && page != Threads && page != UserQuery && page != SeatQuery) {
+            menuKey(key);
+            return;
+        }
         if (key == 127 || key == 8) {
             if (!input.empty()) input.pop_back();
-            return;
-        }
-        if (page == Results && input.empty() && (key < '0' || key > '9')) {
-            message.clear();
-            resultKey(key);
-            return;
-        }
-        if (key >= '0' && key <= '9') {
-            if (input.size() < 6) input += char(key);
-            return;
-        }
-        auto options = choices();
-        if (key == '\n') {
-            if (page == Results) {
-                if (input.size() == 1 && input[0] <= '8') resultKey(input[0]);
-                else message = "无效选项";
-            } else if (options.empty()) {
-                int value = numberOf(input);
-                if (input.empty() && page == People) value = people;
-                if (input.empty() && page == Threads) value = min(threads, pendingPeople);
-                enterNumber(value);
-            } else {
-                int n = input.empty() ? options[cursor].first : numberOf(input);
-                auto it = find_if(options.begin(), options.end(), [n](const Option& o){ return o.first == n; });
-                if (it != options.end()) choose(n);
-                else message = "无效选项";
-            }
-            input.clear();
-            return;
-        }
-        if (key != Up && key != Down && key != Left && key != Right) return;
-        if (page == Home && (key == Left || key == Right)) {
-            go(key == Left ? Buy : Test);
-        } else if ((page == Buy || page == Test) && (key == Left || key == Right)) {
-            go(page == Buy ? Test : Buy);
-        } else if (!options.empty()) {
-            int n = int(options.size());
-            cursor = (cursor + n + (key == Up || key == Left ? -1 : 1)) % n;
-            input.clear();
-        } else if (page == People || page == Threads) {
-            int value = input.empty() ? (page == People ? people : min(threads, pendingPeople)) : numberOf(input);
-            auto values = presets();
-            if (key == Up || key == Right) {
-                auto it = upper_bound(values.begin(), values.end(), value);
-                input = to_string(it == values.end() ? values.front() : *it);
-            } else {
-                auto it = lower_bound(values.begin(), values.end(), value);
-                input = to_string(it == values.begin() ? values.back() : *prev(it));
-            }
+        } else if (key >= '0' && key <= '9' && input.size() < 6) input += char(key);
+        else if (key == '\n') {
+            int value = numberOf(input);
+            if (input.empty() && page == People) value = people;
+            if (input.empty() && page == Threads) value = min(threads, pendingPeople);
+            enterNumber(value);
         }
     }
 
-    void drawCommands() const {
-        auto matches = matching();
-        int count = int(matches.size());
-        int first = max(0, commandIndex - 5);
-        cout << "命令    ↑↓ 选择    Tab 补全    回车执行    Esc 关闭\n\n";
-        for (int i = first; i < min(first + 6, count); ++i) {
-            cout << (i == commandIndex ? "\033[1;36m > " : "   ")
-                 << left << setw(14) << ("/" + matches[i].name) << matches[i].label
-                 << "\033[0m\n";
+    void drawItems(const vector<Command>& items, int active) const {
+        int total = int(items.size());
+        bool compact = search || terminalRows() < 18;
+        int limit = max(3, terminalRows() - 7);
+        int first = clamp(active - limit / 2, 0, max(0,total-limit));
+        int end = min(total, first+limit);
+        for (int i=first; i<end; ++i) {
+            const auto& item = items[i];
+            bool heading = i == first || item.group != items[i-1].group;
+            if (compact)
+                cout << (heading ? item.group : "        ") << "  ";
+            else if (heading)
+                cout << (i == first ? "" : "\n") << "\033[1m" << item.group << "\033[0m\n";
+            // 菜单标签都是汉字，每个汉字占两个终端列。
+            int gap = max(2, 22 - int(item.label.size() / 3) * 2);
+            cout << (i == active ? "\033[1;36m  > " : "    ")
+                 << item.label << string(gap,' ') << "/" << item.name << "\033[0m\n";
         }
-        if (!count) cout << "   没有匹配的命令\n";
-        else if (count > 6) cout << "   " << commandIndex+1 << " / " << count << '\n';
-        if (!message.empty()) cout << message << '\n';
-        cout << "\n/" << input;
+        if (total > limit) cout << "  " << active+1 << " / " << total << '\n';
+    }
+
+    void drawCommands() const {
+        cout << "功能索引   /" << query << "\n\n";
+        auto matches = matching();
+        if (matches.empty()) cout << "无匹配功能\n";
+        else drawItems(matches,commandIndex);
+        if (!indexNotice.empty()) cout << indexNotice << '\n';
+        cout << "\n输入筛选   ↑↓ 选择   回车确认   Esc 关闭";
     }
 
     void drawLock(bool enabled) const {
         cout << "互斥锁保护  " << (enabled ? "\033[1;32m[已开启]" : "\033[1;31m[已关闭]")
-             << "\033[0m    L " << (page == Results ? "切换并重跑" : "切换") << '\n';
+             << "\033[0m" << '\n';
     }
 
     void drawResults() const {
@@ -1266,62 +1253,93 @@ struct App {
             cout << "\033[0m";
         }
         int pages = max(1, (int(rows.size()) + pageSize - 1) / pageSize);
-        cout << "\n共 " << rows.size() << " 条    第 " << cursor/pageSize+1 << " / " << pages << " 页\n"
-             << "[1] 下一页   [2] 上一页   [3] 查用户   [4] 查座位\n"
-             << "[5] 已出票   [6] 分段共用 [7] 冲突用户 [8] 全部   [0] 返回\n"
-             << "↑↓ 选行   ←→ 翻页   回车查看同座订单   / 命令";
+        cout << "\n共 " << rows.size() << " 条    第 " << cursor/pageSize+1 << " / " << pages << " 页\n";
+        if (!message.empty()) cout << message << '\n';
+        if (rows.size() > 1) cout << "↑↓ 选行   ";
+        if (pages > 1) cout << "←→ 翻页  ";
+        if (!rows.empty() && !detailSeat && filterKind != 4) cout << "回车同座  ";
+        cout << "L 切换并重跑";
     }
 
-    void draw() {
-        pageSize = clamp(terminalRows() - 15, 2, 12);
-        cout << "\033[H\033[2J\033[1mrailtest   高铁订票\033[0m\n\n";
-        if (search) {
-            drawCommands();
-            cout << flush;
-            return;
-        }
-        if (inForm()) { drawForm(); cout << flush; return; }
-        if (page == Buy || page == Test)
-            cout << (page == Buy ? "乘客购票" : "并发抢票测试") << "\n\n";
+    string title() const {
         switch (page) {
-            case Home: cout << "/sample  载入两车示例\n\n"; break;
-            case Buy: cout << "合肥南 -> 巢湖东 -> 芜湖\n\n"; break;
-            case Origin: cout << "出发站\n\n"; break;
-            case Destination: cout << route1[counter->trip.from].name << " 出发  /  到达站\n\n"; break;
+            case Home: return "主页";
+            case Buy: return "乘车服务 / 购票 / 车次";
+            case Origin: return "乘车服务 / 购票 / 出发站";
+            case Destination: return "乘车服务 / 购票 / 到达站";
+            case Confirm: return "乘车服务 / 购票 / 确认";
+            case Boarding: return "乘车服务 / 乘客验票";
+            case State: return "信息查询 / 列车状态查询";
+            case Lookup: return "信息查询 / 座位乘客查询";
+            case Reset: return "演示数据 / 清空记录";
+            case Test: return "并发实验 / 并发抢票测试";
+            case People: return "并发实验 / 设置 / 购票人数";
+            case Threads: return "并发实验 / 设置 / 线程数";
+            case UserQuery: return "并发实验 / 本轮订单 / 查用户";
+            case SeatQuery: return "并发实验 / 本轮订单 / 查座位";
+            case Results: {
+                string name = race->mode == 1 ? "末票" : race->mode == 2 ? "随机区间" : "全程抢票";
+                string label = filterKind == 3 ? "用户 " + to_string(filterValue)
+                             : filterKind == 4 ? "座位 " + to_string(filterValue)
+                             : filterKind == 5 ? "已出票" : filterKind == 6 ? "分段共用"
+                             : filterKind == 7 ? "冲突用户" : "全部订单";
+                if (detailSeat) label = to_string(detailSeat) + " 号座";
+                return "并发实验 / " + name + " / " + label;
+            }
+        }
+        return "";
+    }
+
+    void drawMenu() const {
+        switch (page) {
+            case Home: drawItems(homeItems,cursor); break;
+            case Buy: cout << "合肥南 → 巢湖东 → 芜湖\n\n"; break;
+            case Origin: cout << "G0" << counter->train << "\n\n"; break;
+            case Destination: cout << route1[counter->trip.from].name << " 出发\n\n"; break;
             case Confirm: cout << counter->journey() << "   余票 "
                                << counter->selectedTrain().availableSeats(counter->trip.from, counter->trip.to).size()
                                << " 张\n\n"; break;
             case Test:
                 drawLock(useLock);
                 cout << "G01    " << testSeats << " 个座位    " << people << " 人    " << threads << " 个线程\n\n";
+                drawItems(testItems,cursor);
                 break;
-            case People: cout << "购票人数（2 - 10000）    当前 " << people; break;
-            case Threads: cout << "线程数（1 - " << min(32,pendingPeople) << "）    当前 "
-                               << min(threads,pendingPeople); break;
-            case UserQuery: cout << "用户编号（1 - " << race->people << "）"; break;
-            case SeatQuery: cout << "座位号（1 - " << race->seats << "）"; break;
-            case Results: drawResults(); break;
             default: break;
         }
         auto options = choices();
-        for (int i = 0; i < int(options.size()); ++i) {
-            cout << (i == cursor ? "\033[1;36m > " : "   ")
-                 << '[' << options[i].first << "] " << options[i].second << "\033[0m\n";
-        }
+        for (int i = 0; i < int(options.size()); ++i)
+            cout << (i == cursor ? "\033[1;36m  > " : "    ") << options[i].second << "\033[0m\n";
         if (!message.empty()) cout << "\n" << message << '\n';
         if (page == Buy && !counter->history.empty()) {
             cout << "\n已购车票\n";
             for (const string& ticket : counter->history) cout << ticket << '\n';
         }
-        if (page == People || page == Threads) cout << "\n\n←→ 常用值   回车确认   Esc 返回";
-        if (page == UserQuery || page == SeatQuery) cout << "   回车查询   Esc 返回";
-        if (!options.empty()) {
-            cout << "\n↑↓ 选择   ";
-            if (page == Home) cout << "← 购票   → 抢票   ";
-            if (page == Buy || page == Test) cout << "←→ 切换页面   ";
-            cout << "回车确认   / 命令   Esc " << (page == Home ? "退出" : "返回");
-        }
-        cout << "\n> " << input << flush;
+        cout << "\n";
+        if (page == Home || page == Test || options.size()>1) cout << "↑↓ 选择   ";
+        cout << "回车确认";
+        if (page == Test) cout << "   L 切换保护";
+    }
+
+    void drawNumber() const {
+        if (page == People) cout << "购票人数（2 - 10000）    当前 " << people;
+        if (page == Threads) cout << "线程数（1 - " << min(32,pendingPeople) << "）    当前 " << min(threads,pendingPeople);
+        if (page == UserQuery) cout << "用户编号（1 - " << race->people << "）";
+        if (page == SeatQuery) cout << "座位号（1 - " << race->seats << "）";
+        if (!message.empty()) cout << "\n" << message;
+        cout << "\n\n> " << input << "\n\n回车确认";
+    }
+
+    void draw() {
+        pageSize = clamp(terminalRows() - 14, 2, 12);
+        cout << "\033[H\033[2J\033[1mrailtest\033[0m   " << title() << "\n\n";
+        if (search) { drawCommands(); cout << flush; return; }
+        if (inForm()) drawForm();
+        else if (page == Results) drawResults();
+        else if (page == People || page == Threads || page == UserQuery || page == SeatQuery)
+            drawNumber();
+        else drawMenu();
+        cout << (page == Results ? "  / 筛选与索引" : "   / 功能索引")
+             << (page == Home ? "   Q 退出" : "   Esc 返回") << flush;
     }
 };
 
@@ -1337,7 +1355,7 @@ int main(int argc, char* argv[]) {
                 app.handle(readKey());
             }
         } else if (argc == 2 && option == "--version") {
-            cout << "railtest 1.1.0\n";
+            cout << "railtest 1.2.0\n";
         } else if (argc == 2 && option == "--demo") {
             demo();
         } else if (argc == 2 && option == "--bench") {
